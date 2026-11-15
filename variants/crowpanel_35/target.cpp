@@ -11,8 +11,14 @@ ESP32RTCClock fallback_clock;
 ClockFloorRTC rtc_clock(fallback_clock);
 
 #if ENV_INCLUDE_GPS
-NmeaGpsDriver gps_driver(Serial1);
-MicroNMEALocationProvider gps(gps_driver, &rtc_clock);
+// No GPS_EN/GPS_RESET line on this board, so the core provider's stop() is a pin
+// no-op and the receiver kept drawing full tracking current through every rest of
+// the GPS saver. The Wada provider sends UBX-CFG-RST (controlled GNSS stop/start)
+// instead and retries the start until sentences flow again. A receiver that does
+// not speak UBX ignores the binary message, so a non-u-blox module behaves as it
+// did before. The Wada provider opens Serial1 on its first start (core 1.19 leaves
+// that to the provider); no baud probe is opted into here.
+WadaNmeaLocationProvider gps(Serial1, &rtc_clock);
 EnvironmentSensorManager sensors(gps);
 #else
 EnvironmentSensorManager sensors;
