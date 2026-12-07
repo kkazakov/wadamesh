@@ -22,6 +22,9 @@ static const uint16_t k_tdeck[BATTERY_OCV_POINTS] = {
 
 static int pctL2(uint16_t mv, uint16_t full = 0)    { return batteryOcvPercent(mv, k_l2, BATTERY_OCV_POINTS, full); }
 static int pctTDeck(uint16_t mv, uint16_t full = 0) { return batteryOcvPercent(mv, k_tdeck, BATTERY_OCV_POINTS, full); }
+static int ancL2(uint16_t mv, uint16_t full = 0, uint16_t empty = 0) {
+  return batteryOcvPercentAnchored(mv, k_l2, BATTERY_OCV_POINTS, full, empty);
+}
 
 int main() {
   // Every table point lands on its exact 10% step, on both curves.
@@ -90,6 +93,58 @@ int main() {
   assert(batteryOcvPercent(3800, k_l2, 1, 0) == -1);
   static const uint16_t k_zero[2] = { 0, 0 };
   assert(batteryOcvPercent(3800, k_zero, 2, 0) == -1);
+
+  // ---- batteryOcvPercentAnchored: the calibrated full/empty anchor the end segments ----
+
+  // Uncalibrated is exactly the plain curve, millivolt for millivolt.
+  for (uint32_t mv = 3000; mv <= 4400; ++mv)
+    assert(ancL2((uint16_t)mv) == pctL2((uint16_t)mv));
+
+  // The regression: a 4.10 V "full" must not move the plateau. Scaling the table by
+  // 4100/4180 read 3710 mV as 68%; anchoring keeps every interior point on its step.
+  assert(ancL2(4100, 4100) == 100);
+  assert(ancL2(4040, 4100) == 90);
+  assert(ancL2(4070, 4100) == 95);                      // midpoint of the re-anchored top
+  for (int i = 2; i < BATTERY_OCV_POINTS; ++i) assert(ancL2(k_l2[i], 4100) == 100 - i * 10);
+
+  // Empty anchors the bottom the same way: 3.5 V reads 0%, the 20% point keeps its mV.
+  assert(ancL2(3500, 0, 3500) == 0);
+  assert(ancL2(3490, 0, 3500) == 0);
+  assert(ancL2(3560, 0, 3500) == 10);
+  assert(ancL2(3623, 0, 3500) == 20);
+  assert(ancL2(3710, 0, 3500) == 50);
+
+  // Both ends at once.
+  assert(ancL2(4100, 4100, 3500) == 100);
+  assert(ancL2(3500, 4100, 3500) == 0);
+  assert(ancL2(3710, 4100, 3500) == 50);
+
+  // An anchor outside the table's span is ignored, never inverted.
+  assert(ancL2(3710, 3200) == 50);
+  assert(ancL2(3710, 0, 4300) == 50);
+  assert(ancL2(4180, 3200) == 100);
+
+  // Both anchors inside one segment degrade to a straight line between them; an
+  // "empty" above the "full" is refused.
+  assert(ancL2(4100, 4100, 4050) == 100);
+  assert(ancL2(4050, 4100, 4050) == 0);
+  assert(ancL2(4075, 4100, 4050) == 50);
+  assert(batteryOcvPercentAnchored(3700, k_l2, BATTERY_OCV_POINTS, 3600, 3900) == -1);
+  assert(batteryOcvPercentAnchored(3700, nullptr, BATTERY_OCV_POINTS, 0, 0) == -1);
+  assert(batteryOcvPercentAnchored(3700, k_l2, 1, 0, 0) == -1);
+
+  // Monotonic across every anchor pair a board can pass in.
+  static const uint16_t k_fulls[]  = { 0, 4041, 4100, 4180, 4350 };
+  static const uint16_t k_empties[] = { 0, 3200, 3300, 3482, 3500, 3600 };
+  for (uint16_t full : k_fulls)
+    for (uint16_t empty : k_empties) {
+      int prev = 0;
+      for (uint32_t mv = 3000; mv <= 4400; ++mv) {
+        const int p = batteryOcvPercentAnchored((uint16_t)mv, k_l2, BATTERY_OCV_POINTS, full, empty);
+        assert(p >= prev && p <= 100);
+        prev = p;
+      }
+    }
 
   printf("test_battery_ocv: all assertions passed\n");
   return 0;

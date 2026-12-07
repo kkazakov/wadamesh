@@ -45,6 +45,7 @@ bool WioTrackerL2Board::ensureBatteryAdc() {
   if (!WioTrackerL2Io::ready() || !WioTrackerL2Io::setBatterySense(true)) return false;
   delay(10);
   _batteryAdcReady = _batteryAdc.begin(0x48, &Wire);
+  if (!_batteryAdcReady) noteBatteryAdcFailure(now);
   // GAIN_ONE (±4.096 V), not GAIN_TWO (±2.048 V): the pack sits behind a 2:1
   // divider, so a full 4.2 V cell puts 2.10 V on AIN0 — past GAIN_TWO's full
   // scale. The ADC saturates at 32767 there, clipping every pack voltage above
@@ -99,8 +100,18 @@ uint16_t WioTrackerL2Board::getBattMilliVolts() {
     // probe path, which ensureBatteryAdc() rate-limits to one attempt per 15 s.
     _batteryAdcReady   = false;
     _nextBatteryProbeMs = now + 15000;
+    noteBatteryAdcFailure(now);
   }
   return _lastBatteryMv;
+}
+
+// A failed read holds the last good value for as long as the ADC stays quiet, so a
+// dead or unpowered ADS1115 shows up as a battery readout that simply stops moving —
+// indistinguishable from a pack on its plateau. Say so, at most once a minute.
+void WioTrackerL2Board::noteBatteryAdcFailure(uint32_t now) {
+  if (_lastBatteryWarnMs && (uint32_t)(now - _lastBatteryWarnMs) < 60000) return;   // the first one always speaks
+  _lastBatteryWarnMs = now ? now : 1;
+  Serial.println("[wio-l2] battery ADC not answering - holding the last reading");
 }
 
 bool WioTrackerL2Board::sdCardPresent() {

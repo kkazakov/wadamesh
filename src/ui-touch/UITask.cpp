@@ -22703,7 +22703,14 @@ static void buildBatteryPage() {
 #else
     // Calibrate: the current voltage counts as 100% (packs whose full voltage is not
     // 4.2 V). Tap sets it; hold resets.
-    lv_obj_t* b = setActionRow(c, LV_SYMBOL_BATTERY_FULL, "Calibrate as full", nullptr, nullptr, nullptr, SET_NORMAL, false);
+    // The stored value is shown on the row: a stale "full" is invisible otherwise, and
+    // it moves the whole readout (a 4.10 V full on the L2's 4.18 V curve read 10-18
+    // points high for days). calibrateBatteryCb() refreshes it after a change.
+    char calv[16];
+    { const uint16_t cal = touchPrefsGetBattFullMv();
+      if (cal) snprintf(calv, sizeof calv, "%u.%02u V", (unsigned)(cal / 1000), (unsigned)((cal % 1000) / 10));
+      else     snprintf(calv, sizeof calv, "%s", TR("default")); }
+    lv_obj_t* b = setActionRow(c, LV_SYMBOL_BATTERY_FULL, "Calibrate as full", calv, nullptr, nullptr, SET_NORMAL, false);
     lv_obj_add_event_cb(b, calibrateBatteryCb, LV_EVENT_SHORT_CLICKED, nullptr);
     lv_obj_add_event_cb(b, calibrateBatteryCb, LV_EVENT_LONG_PRESSED, nullptr);
     setNote(c, "Tap with a full battery to call its voltage 100%. Hold to go back to the default.");
@@ -28457,14 +28464,21 @@ static bool     s_batt_full_loaded = false;
 static const uint16_t kBattFullMaxMv = 4400;
 static uint16_t batteryFullMv() {
   if (!s_batt_full_loaded) { s_batt_full_mv = touchPrefsGetBattFullMv(); s_batt_full_loaded = true; }
+  if (const uint16_t* ocv = boardBatteryOcvTable()) {
+    // A board with a measured curve uses its own 100% point as the reference (the L2
+    // pack rests at 4.18 V, not 4.20). A calibration counts only when it sits ABOVE
+    // the curve's 90% point: below that it would invert the top segment, which is the
+    // signature of a bad capture — a pack that was not actually full, or the old
+    // GAIN_TWO clip at 4096 mV. Such a value used to scale the WHOLE table down, which
+    // moved the plateau points by tens of mV; on a plateau worth 2-4 mV per percentage
+    // point that read 10-18 points high for most of the discharge and then collapsed
+    // in the tail. batteryOcvPercentAnchored() re-anchors only the top segment.
+    if (s_batt_full_mv && s_batt_full_mv <= kBattFullMaxMv && s_batt_full_mv > ocv[1]) return s_batt_full_mv;
+    return ocv[0];
+  }
   // A calibration taken on USB before the guard in calibrateBatteryCb stored the charger's
   // rail as 100%, so a full pack resting at 4.18 V read about 60%. Fall back to the default.
   if (s_batt_full_mv && s_batt_full_mv <= kBattFullMaxMv) return s_batt_full_mv;
-  // Uncalibrated (or a bogus calibration): a board with a measured OCV table uses its
-  // own 100% point (the L2 pack rests at 4.18 V, not 4.20); the rest keep the Li-ion
-  // default. The table's point is scaled by this value in batteryOcvPercent(), so
-  // passing ocv[0] keeps the measured curve's shape.
-  if (const uint16_t* ocv = boardBatteryOcvTable()) return ocv[0];
   return 4200;
 }
 // The voltage that reads 0%: 3.3 V, or up to 3.6 V for a pack that shuts down before
@@ -28698,10 +28712,12 @@ static int batteryPercentFromMv(uint16_t mv) {
   uint16_t empty = batteryEmptyMv();
   if (full < empty + 300) empty = 3300;   // a low calibrated full: keep a usable span
   // A board with a measured discharge curve interpolates it (see BatteryOcv.h
-  // for why linear cannot work). The rest keep the linear map — EMPTY from the
-  // user's "Empty at" (3.30 V when unset), FULL = the calibrated full.
+  // for why linear cannot work), with the calibrated full and the "Empty at"
+  // voltage anchoring the two end segments — the plateau keeps its measured
+  // millivolts. The rest keep the linear map — EMPTY from the user's "Empty at"
+  // (3.30 V when unset), FULL = the calibrated full.
   if (const uint16_t* ocv = boardBatteryOcvTable())
-    return batteryOcvPercent(mv, ocv, BATTERY_OCV_POINTS, full);
+    return batteryOcvPercentAnchored(mv, ocv, BATTERY_OCV_POINTS, full, empty);
   if (mv >= full)  return 100;
   if (mv <= empty) return 0;
   return (int)((mv - empty) * 100 / (full - empty));
@@ -28742,12 +28758,22 @@ static int batteryPercentPublished(uint16_t mv) {
 // voltage as the new 100%; LONG_PRESSED resets to the default Li-ion curve. Same
 // on V4 + T-Deck. SHORT_CLICKED (not CLICKED) so a long-press to reset doesn't
 // also fall through and calibrate.
+// The "Calibrate as full" row shows the stored value; refresh it in place after a change.
+static void calibrateRowValue(lv_event_t* e) {
+  const uint16_t cal = touchPrefsGetBattFullMv();
+  char v[16];
+  if (cal) snprintf(v, sizeof v, "%u.%02u V", (unsigned)(cal / 1000), (unsigned)((cal % 1000) / 10));
+  else     snprintf(v, sizeof v, "%s", TR("default"));
+  setActionValue(lv_event_get_current_target(e), v);
+}
+
 static void calibrateBatteryCb(lv_event_t* e) {
   const lv_event_code_t code = lv_event_get_code(e);
   if (code == LV_EVENT_LONG_PRESSED) {
     touchPrefsSetBattFullMv(0);
     s_batt_full_mv = 0; s_batt_full_loaded = true;
     batteryPercentReset();   // the curve moved: let the published % re-seed
+    calibrateRowValue(e);
     if (g_lv.task) g_lv.task->showAlert(TR("Battery calibration reset to default"), 2200);
     return;
   }
@@ -28767,9 +28793,19 @@ static void calibrateBatteryCb(lv_event_t* e) {
     if (g_lv.task) g_lv.task->showAlert(TR("Unplug USB, then calibrate with a full battery"), 2600);
     return;
   }
+  // A board with a measured curve only accepts a full ABOVE its own 90% point: at or
+  // below it the top segment would invert, and the pack was plainly not full. Storing
+  // it anyway is how a 4.10 V "full" on the L2 (curve top 4.18 V) came to be.
+  if (const uint16_t* ocv = boardBatteryOcvTable()) {
+    if (mv <= ocv[1] + 20) {
+      if (g_lv.task) g_lv.task->showAlert(TR("Battery read too low for this pack — charge fully first"), 2600);
+      return;
+    }
+  }
   touchPrefsSetBattFullMv(mv);
   s_batt_full_mv = mv; s_batt_full_loaded = true;
   batteryPercentReset();   // the curve moved: let the published % re-seed
+  calibrateRowValue(e);
   char b[72];
   snprintf(b, sizeof b, TR("Calibrated: 100%% = %u.%02u V  (long-press to reset)"),
            (unsigned)(mv / 1000), (unsigned)((mv % 1000) / 10));

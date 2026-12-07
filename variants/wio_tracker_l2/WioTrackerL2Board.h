@@ -15,10 +15,12 @@ public:
 private:
   bool ensureBatteryAdc();
   int16_t readBatteryAdcBounded();   // timeout-bounded single-ended read (see .cpp)
+  void noteBatteryAdcFailure(uint32_t now);   // rate-limited; a silent ADC freezes the readout
 
   Adafruit_ADS1115 _batteryAdc;
   bool _batteryAdcReady = false;
   uint16_t _lastBatteryMv = 0;
   uint32_t _lastBatteryReadMs = 0;
   uint32_t _nextBatteryProbeMs = 0;
+  uint32_t _lastBatteryWarnMs = 0;
 };
